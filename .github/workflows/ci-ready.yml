@@ -1,6 +1,8 @@
 name: CI — ready / review lane
 
 on:
+  push:
+    branches: [codex/1250-ready-preflight]
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, ready_for_review]
@@ -12,7 +14,139 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  experiment-preflight:
+    name: CI efficiency / isolated preflight
+    if: >-
+      ${{ github.event_name == 'push' && github.repository == 'zengchuang-hw/OmniRSI'
+      && github.ref == 'refs/heads/codex/1250-ready-preflight' }}
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Verify frozen source inputs and reject a wrong tree
+        env:
+          PLAN_COMMENT: "7577683769"
+          PLAN_SHA256: "3980faa0b399869e3fc698b05ff15b3f749febe0677f2057d651c9e83bc8cd9c"
+        run: |
+          mkdir -p "$RUNNER_TEMP/ready-preflight"
+          curl --fail --silent --show-error --max-time 20 \
+            "https://api.github.com/repos/InferMatrixLab/InferRSI/issues/comments/$PLAN_COMMENT" \
+            -o "$RUNNER_TEMP/ready-plan-comment.json"
+          python - <<'PY'
+          import copy
+          import json
+          import os
+          from pathlib import Path
+          from tools import compare_ready_reports as audit
+
+          temp = Path(os.environ["RUNNER_TEMP"])
+          comment = json.loads((temp / "ready-plan-comment.json").read_text())
+          if comment["user"]["login"] != "zengchuang-hw":
+              raise SystemExit("Unexpected plan author")
+          body = comment["body"].split("\n")
+          start = body.index("```ready-preflight-plan") + 1
+          encoded = "\n".join(body[start:body.index("```", start)])
+          fingerprint = audit.digest(encoded.encode("utf-8"))
+          if fingerprint != os.environ["PLAN_SHA256"]:
+              raise SystemExit("Frozen plan digest does not match")
+          plan = json.loads(encoded)
+          refs = [plan["common_commit"], *(item["commit"] for item in plan["endpoints"].values())]
+          if not all(audit.hex_digest(ref, 40) for ref in refs):
+              raise SystemExit("Plan contains a non-SHA source reference")
+          audit.git("fetch", "--no-tags", "--depth=3", "origin", *refs)
+          problems = []
+          accepted = audit.source_evidence(plan, problems)
+          wrong_tree = copy.deepcopy(plan)
+          wrong_tree["endpoints"]["A"]["tree"] = wrong_tree["endpoints"]["B"]["tree"]
+          wrong_tree_problems = []
+          audit.source_evidence(wrong_tree, wrong_tree_problems)
+          actual = audit.git("rev-parse", "HEAD").decode().strip()
+          evidence = {
+              "controller_commit": actual,
+              "controller_tree": audit.git("rev-parse", "HEAD^{tree}").decode().strip(),
+              "plan_sha256": fingerprint,
+              "source_delta": accepted,
+              "source_errors": problems,
+              "wrong_tree_errors": wrong_tree_problems,
+          }
+          (temp / "ready-preflight/source.json").write_text(json.dumps(evidence, indent=2))
+          if actual != os.environ["GITHUB_SHA"] or problems or wrong_tree_problems != [
+              "plan: A tree mismatch"
+          ]:
+              raise SystemExit("Source evidence did not match expected positive/negative outcomes")
+          PY
+      - name: Record runner and dependency identities
+        run: |
+          python -m pip install --report "$RUNNER_TEMP/ready-pip-report.json" \
+            "pytest==9.2.0" "pytest-xdist==3.8.0"
+          python - <<'PY'
+          import importlib.metadata as metadata
+          import json
+          import os
+          import platform
+          from pathlib import Path
+          from tools import compare_ready_reports as audit
+
+          temp = Path(os.environ["RUNNER_TEMP"])
+          report = json.loads((temp / "ready-pip-report.json").read_text())
+          installed = sorted(
+              (row["metadata"]["name"], row["metadata"]["version"],
+               row["download_info"]["archive_info"]["hashes"]["sha256"])
+              for row in report["install"]
+          )
+          environment = {
+              "runner_image": os.environ["ImageOS"] + " " + os.environ["ImageVersion"],
+              "runner_arch": os.environ["RUNNER_ARCH"],
+              "python": platform.python_version(),
+              "pytest": metadata.version("pytest"),
+              "pytest_xdist": metadata.version("pytest-xdist"),
+              "dependency_manifest_sha256": audit.digest(json.dumps(installed).encode()),
+              "downloaded_dependencies": installed,
+          }
+          (temp / "ready-preflight/environment.json").write_text(
+              json.dumps(environment, indent=2),
+          )
+          PY
+      - name: Verify serial and xdist receipts on the synthetic suite
+        id: receipts
+        run: >-
+          python -m pytest -o addopts= -q tests/repository/test_ready_pytest_receipt.py
+          --basetemp="$RUNNER_TEMP/ready-receipt-fixtures"
+      - name: Retain sanitized receipt examples
+        if: >-
+          ${{ !cancelled() && (steps.receipts.outcome == 'success'
+          || steps.receipts.outcome == 'failure') }}
+        run: |
+          python - <<'PY'
+          import os
+          import shutil
+          from pathlib import Path
+
+          temp = Path(os.environ["RUNNER_TEMP"])
+          expected = ("serial", "parallel", "failure", "error", "collect-only")
+          for name in expected:
+              files = list((temp / "ready-receipt-fixtures").rglob(name + ".json"))
+              if len(files) == 1:
+                  shutil.copyfile(files[0], temp / "ready-preflight" / (name + ".json"))
+          PY
+      - name: Retain preflight evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ready-isolated-preflight
+          path: ${{ runner.temp }}/ready-preflight/*.json
+          if-no-files-found: warn
+          retention-days: 7
+
   installed-package:
+    if: github.event_name != 'push'
     permissions:
       contents: read
     strategy:
@@ -42,6 +176,7 @@ jobs:
           env -u PYTHONPATH INFERRSI_CHECKOUT_RESOURCES="$GITHUB_WORKSPACE/src/inferrsi" INFERRSI_SESSION_LOCK_PROBE="$GITHUB_WORKSPACE/tests/harness/session_lock_probe.py" INFERRSI_PRE_CHANGE_SESSIONS="$GITHUB_WORKSPACE/tests/fixtures/optimization-session" "$RUNNER_TEMP/wheel-env/bin/python" -I check_installed.py
 
   full-check:
+    if: github.event_name != 'push'
     permissions:
       contents: read
     strategy:
