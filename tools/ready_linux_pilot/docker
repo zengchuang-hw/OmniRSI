@@ -1,0 +1,127 @@
+#!/usr/bin/env python3
+"""Pass through the fixed CPU grader's Docker commands and record observed image IDs."""
+
+import email.parser
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+DOCKER = os.environ["READY_REAL_DOCKER"]
+OUT = Path(os.environ["READY_DOCKER_RECEIPTS"])
+DIGEST = re.compile(r"sha256:[0-9a-f]{64}").fullmatch
+TASK_CONTAINER = re.compile(r"fai-kfc-[a-z0-9-]+-[0-9]{8}T[0-9]{6}Z(?:-verify)?").fullmatch
+VENV_SITE = "/opt/kernelbench-venv/lib/python3.11/site-packages"
+
+
+def read(*args):
+    return subprocess.check_output(
+        [DOCKER, *args], stderr=subprocess.DEVNULL, text=True, timeout=10
+    ).strip()
+
+
+def image_id(*args):
+    value = read(*args)
+    if not DIGEST(value):
+        raise ValueError("unknown docker ID")
+    return value
+
+
+def container_image(container):
+    return image_id("container", "inspect", "--format", "{{.Image}}", container)
+
+
+def image_ref(reference):
+    return image_id("image", "inspect", "--format", "{{.Id}}", reference)
+
+
+def field(args, name):
+    return args[args.index(name) + 1]
+
+
+def inventory(container, directory):
+    read("cp", f"{container}:/var/lib/dpkg/status", str(directory / "status"))
+    packages = []
+    for block in (directory / "status").read_text(encoding="utf-8").split("\n\n"):
+        stanza = email.parser.Parser().parsestr(block)
+        if stanza.get("Status") == "install ok installed":
+            packages.append([stanza["Package"], stanza["Version"], stanza["Architecture"]])
+    read("cp", f"{container}:{VENV_SITE}", str(directory / "python"))
+    dists = []
+    for meta in (directory / "python").glob("*.dist-info/METADATA"):
+        with meta.open(encoding="utf-8") as stream:
+            stanza = email.parser.Parser().parse(stream, headersonly=True)
+        if stanza.get("Name") and stanza.get("Version"):
+            dists.append([stanza["Name"], stanza["Version"]])
+    if not packages or not dists:
+        raise ValueError("incomplete container inventories")
+    return {"dpkg": sorted(packages), "venv_python": sorted(dists)}
+
+
+def build_receipt(meta, args):
+    result = json.loads(meta.read_bytes())
+    resolved = result["buildx.build.provenance"]["materials"]
+    base = [
+        m["digest"]["sha256"] for m in resolved
+        if m["uri"].split("?", 1)[0] == "pkg:docker/python@3.11-slim-bookworm"
+        or m["uri"].split("?", 1)[0] == "pkg:docker/docker.io/library/python@3.11-slim-bookworm"
+    ]
+    image = image_ref(field(args, "-t"))
+    manifest = result["containerimage.digest"]
+    if (len(base) != 1 or not DIGEST("sha256:" + base[0]) or not DIGEST(manifest)
+            or result["containerimage.config.digest"] != image):
+        raise ValueError("unbound build metadata")
+    return {"image": image, "base_digest": "sha256:" + base[0], "manifest": manifest}
+
+
+def observe(args):
+    build = args[:2] == ["buildx", "build"] and "--load" in args and "-t" in args
+    grader_run = args[:1] == ["run"] and "--name" in args and TASK_CONTAINER(field(args, "--name"))
+    commit = args[:1] == ["commit"] and len(args) == 3 and TASK_CONTAINER(args[1])
+    if not (build or grader_run or commit):
+        os.execv(DOCKER, [DOCKER, *args])
+    kind = "build" if build else "commit" if commit else "run"
+    row = {"command": kind}
+    with tempfile.TemporaryDirectory(dir=OUT.parent) as sandbox:
+        directory = Path(sandbox)
+        env = os.environ.copy()
+        actual = args
+        if build:
+            metadata = directory / "buildx.json"
+            actual = [*args[:-1], "--metadata-file", str(metadata), args[-1]]
+            env["BUILDX_METADATA_PROVENANCE"] = "max"
+        result = subprocess.run([DOCKER, *actual], env=env, check=False)
+        rc = result.returncode
+        row["exit_code"] = rc
+        if rc == 0:
+            try:
+                if build:
+                    row.update(build_receipt(metadata, args))
+                elif commit:
+                    row.update(container=args[1], source_image=container_image(args[1]),
+                               image=image_ref(args[2]))
+                else:
+                    container = field(args, "--name")
+                    row.update(container=container, image=container_image(container))
+                    if container.endswith("-verify"):
+                        row.update(inventory(container, directory))
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+                row["error"] = "docker_evidence_incomplete"
+        try:
+            with OUT.open("a", encoding="utf-8") as output:
+                output.write(json.dumps(row, sort_keys=True) + "\n")
+        except OSError:
+            pass
+    if rc < 0:
+        if -rc not in (signal.SIGKILL, signal.SIGSTOP):
+            signal.signal(-rc, signal.SIG_DFL)
+        os.kill(os.getpid(), -rc)
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(observe(sys.argv[1:]))

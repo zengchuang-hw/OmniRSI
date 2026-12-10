@@ -1,6 +1,8 @@
 name: CI — ready / review lane
 
 on:
+  push:
+    branches: ['codex/1250-linux-evidence']
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, ready_for_review]
@@ -8,11 +10,12 @@ on:
     types: [checks_requested]
 
 concurrency:
-  group: ready-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.event_name == 'push' && 'ready-linux-provenance-pilot' || format('ready-{0}', github.event.pull_request.number || github.ref) }}
+  cancel-in-progress: ${{ github.event_name != 'push' }}
 
 jobs:
   installed-package:
+    if: github.event_name != 'push'
     permissions:
       contents: read
     strategy:
@@ -42,6 +45,7 @@ jobs:
           env -u PYTHONPATH INFERRSI_CHECKOUT_RESOURCES="$GITHUB_WORKSPACE/src/inferrsi" INFERRSI_SESSION_LOCK_PROBE="$GITHUB_WORKSPACE/tests/harness/session_lock_probe.py" INFERRSI_PRE_CHANGE_SESSIONS="$GITHUB_WORKSPACE/tests/fixtures/optimization-session" "$RUNNER_TEMP/wheel-env/bin/python" -I check_installed.py
 
   full-check:
+    if: github.event_name != 'push'
     permissions:
       contents: read
     strategy:
@@ -401,3 +405,104 @@ jobs:
             ${{ runner.temp }}/host-primitives-results.xml
             ${{ runner.temp }}/host-wheel.log
           retention-days: 30
+
+  linux-evidence-chromium:
+    name: CI efficiency pilot / chromium
+    if: ${{ github.event_name == 'push' && github.repository == 'zengchuang-hw/OmniRSI' && github.ref_name == 'codex/1250-linux-evidence' && github.run_attempt == '1' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 8
+    permissions:
+      contents: read
+    steps:
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      with:
+        fetch-depth: 2
+        persist-credentials: false
+    - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+      with:
+        python-version: 3.11.18
+    - name: Verify pilot source and runtime
+      run: |
+        mkdir -p "$RUNNER_TEMP/linux-evidence"
+        cp -r tools/ready_linux_pilot "$RUNNER_TEMP/linux-evidence/controller"
+        python "$RUNNER_TEMP/linux-evidence/controller/pilot.py" check
+        git checkout --detach HEAD^
+        chmod +x "$RUNNER_TEMP/linux-evidence/controller/docker"
+    - name: Install Python dependencies
+      run: python "$RUNNER_TEMP/linux-evidence/controller/pilot.py" deps browser
+    - name: Observe the normal Playwright install
+      run: python "$RUNNER_TEMP/linux-evidence/controller/pilot.py" browser
+    - name: Retain pilot receipts
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      if: always()
+      with:
+        name: ready-linux-chromium
+        path: ${{ runner.temp }}/linux-evidence/evidence/*.json
+        if-no-files-found: warn
+        retention-days: 30
+  linux-evidence-phibench:
+    name: CI efficiency pilot / phibench
+    if: ${{ github.event_name == 'push' && github.repository == 'zengchuang-hw/OmniRSI' && github.ref_name == 'codex/1250-linux-evidence' && github.run_attempt == '1' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      with:
+        fetch-depth: 2
+        persist-credentials: false
+    - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+      with:
+        python-version: 3.11.18
+    - name: Verify pilot source and runtime
+      run: |
+        mkdir -p "$RUNNER_TEMP/linux-evidence"
+        cp -r tools/ready_linux_pilot "$RUNNER_TEMP/linux-evidence/controller"
+        python "$RUNNER_TEMP/linux-evidence/controller/pilot.py" check
+        git checkout --detach HEAD^
+        chmod +x "$RUNNER_TEMP/linux-evidence/controller/docker"
+    - name: Install dev deps
+      run: python "$RUNNER_TEMP/linux-evidence/controller/pilot.py" deps
+    - name: Check out the pinned Phi-Bench tasks
+      id: phibench-checkout
+      if: ${{ !cancelled() }}
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      with:
+        repository: one2piece2hello/faibench_Frontier_InfraBench
+        ref: 90d7251b03f51ebf30a3ffdf0323aed764fd920e
+        path: .phibench
+        persist-credentials: false
+    - name: Grade the Φ-Bench CPU task
+      if: ${{ !cancelled() && steps.phibench-checkout.outcome == 'success' }}
+      env:
+        INFERRSI_TEST_PHIBENCH_CPU_ROOT: ${{ github.workspace }}/.phibench
+      run: |
+        export READY_REAL_DOCKER="$(command -v docker)"
+        export READY_DOCKER_RECEIPTS="$RUNNER_TEMP/linux-evidence/docker.jsonl"
+        export PATH="$RUNNER_TEMP/linux-evidence/controller:$PATH"
+        docker info --format '{{.ServerVersion}}'
+        python -m pytest tests/benchmark/test_phibench_cpu_integration.py -rs \
+          --basetemp "$RUNNER_TEMP/phibench-cpu" \
+          --junitxml "$RUNNER_TEMP/phibench-cpu-junit.xml"
+        python - "$RUNNER_TEMP/phibench-cpu-junit.xml" <<'PY'
+        import sys
+        from xml.etree import ElementTree
+
+        cases = ElementTree.parse(sys.argv[1]).findall(".//testcase")
+        if len(cases) != 1 or any(cases[0].find(tag) is not None
+                                  for tag in ("skipped", "failure", "error")):
+            raise SystemExit("Expected one executed and passing Φ-Bench CPU test")
+        PY
+      id: pilot-grade
+    - name: Bind actual grader images and inventory
+      if: ${{ !cancelled() && (steps.pilot-grade.outcome == 'success' || steps.pilot-grade.outcome == 'failure') }}
+      run: python "$RUNNER_TEMP/linux-evidence/controller/pilot.py" docker
+    - name: Retain pilot receipts
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      if: always()
+      with:
+        name: ready-linux-phibench
+        path: ${{ runner.temp }}/linux-evidence/evidence/*.json
+        if-no-files-found: warn
+        retention-days: 30
