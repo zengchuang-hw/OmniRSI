@@ -1,0 +1,206 @@
+#!/usr/bin/env python3
+"""Pass through the fixed CPU grader's Docker commands and record observed image IDs."""
+
+import email.parser
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+DOCKER = os.environ["READY_REAL_DOCKER"]
+OUT = Path(os.environ["READY_DOCKER_RECEIPTS"])
+DIGEST = re.compile(r"sha256:[0-9a-f]{64}").fullmatch
+CONTAINER_ID = re.compile(r"[0-9a-f]{64}").fullmatch
+TASK_CONTAINER = re.compile(r"fai-kfc-[a-z0-9-]+-[0-9]{8}T[0-9]{6}Z").fullmatch
+VERIFY = re.compile(
+    r"exec timeout --signal=TERM --kill-after=60 [0-9]+ bash /tests/test\.sh"
+).fullmatch
+VENV_SITE = "/opt/kernelbench-venv/lib/python3.11/site-packages"
+PROVENANCE_KEYS = ("buildx.build.provenance", "buildx.build.provenance/linux/amd64")
+CONFIG_KEY = "containerimage.config.digest"
+MANIFEST_KEY = "containerimage.digest"
+PYTHON_BASES = frozenset(
+    f"pkg:docker/{prefix}python@3.11-slim-bookworm"
+    for prefix in ("", "library/", "docker.io/library/")
+)
+
+
+def read(*args):
+    return subprocess.check_output(
+        [DOCKER, *args], stderr=subprocess.DEVNULL, text=True, timeout=10
+    ).strip()
+
+
+def image_id(*args):
+    value = read(*args)
+    if not DIGEST(value):
+        raise ValueError("unknown docker ID")
+    return value
+
+
+def container_identity(container):
+    result = read("container", "inspect", "--format", "{{.Id}} {{.Image}}", container).split()
+    if len(result) != 2 or not CONTAINER_ID(result[0]) or not DIGEST(result[1]):
+        raise ValueError("unknown container identity")
+    return {"container_id": result[0], "image": result[1]}
+
+
+def image_ref(reference):
+    return image_id("image", "inspect", "--format", "{{.Id}}", reference)
+
+
+def field(args, name):
+    return args[args.index(name) + 1]
+
+
+def inventory(container, directory):
+    read("cp", f"{container}:/var/lib/dpkg/status", str(directory / "status"))
+    packages = []
+    for block in (directory / "status").read_text(encoding="utf-8").split("\n\n"):
+        stanza = email.parser.Parser().parsestr(block)
+        if stanza.get("Status") == "install ok installed":
+            packages.append([stanza["Package"], stanza["Version"], stanza["Architecture"]])
+    read("cp", f"{container}:{VENV_SITE}", str(directory / "python"))
+    dists = []
+    for meta in (directory / "python").glob("*.dist-info/METADATA"):
+        with meta.open(encoding="utf-8") as stream:
+            stanza = email.parser.Parser().parse(stream, headersonly=True)
+        if stanza.get("Name") and stanza.get("Version"):
+            dists.append([stanza["Name"], stanza["Version"]])
+    if not packages or not dists:
+        raise ValueError("incomplete container inventories")
+    return {"dpkg": sorted(packages), "venv_python": sorted(dists)}
+
+
+def build_receipt(meta, args):
+    receipt = {"problems": []}
+    problems = receipt["problems"]
+    try:
+        version = re.search(r"\bv\d+\.\d+\.\d+\b", read("buildx", "version"))
+    except (OSError, subprocess.SubprocessError):
+        version = None
+    if version:
+        receipt["buildx_version"] = version.group()
+    else:
+        problems.append("buildx_version_missing")
+    try:
+        receipt["image"] = image_ref(field(args, "-t"))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        problems.append("loaded_image_missing")
+    try:
+        result = json.loads(meta.read_bytes())
+    except (OSError, ValueError):
+        result = None
+    if not isinstance(result, dict):
+        problems.append("buildx_metadata_unreadable")
+        return receipt
+    found = [key for key in PROVENANCE_KEYS if key in result]
+    receipt["metadata_keys"] = {key: key in result for key in (*PROVENANCE_KEYS,
+                                                               CONFIG_KEY, MANIFEST_KEY)}
+    bases = set()
+    if not found:
+        problems.append("buildx_provenance_missing")
+    else:
+        for key in found:
+            info = result[key]
+            materials = info.get("materials") if isinstance(info, dict) else None
+            if not isinstance(materials, list):
+                problems.append("buildx_materials_missing")
+                continue
+            for material in materials:
+                uri = material.get("uri") if isinstance(material, dict) else None
+                if not isinstance(uri, str) or uri.partition("?")[0] not in PYTHON_BASES:
+                    continue
+                hashes = material.get("digest")
+                value = hashes.get("sha256") if isinstance(hashes, dict) else None
+                if isinstance(value, str) and DIGEST("sha256:" + value):
+                    bases.add("sha256:" + value)
+                else:
+                    problems.append("base_digest_invalid")
+        if len(bases) == 1:
+            receipt["base_digest"] = bases.pop()
+        else:
+            problems.append("base_digest_ambiguous" if bases else "base_digest_missing")
+    manifest = result.get(MANIFEST_KEY)
+    if isinstance(manifest, str) and DIGEST(manifest):
+        receipt["manifest"] = manifest
+    else:
+        problems.append("build_manifest_missing")
+    config = result.get(CONFIG_KEY)
+    if isinstance(config, str) and DIGEST(config):
+        receipt["config"] = config
+        if config != receipt.get("image"):
+            problems.append("build_config_image_mismatch")
+    else:
+        problems.append("build_config_missing")
+    return receipt
+
+
+def verifier_container(args):
+    if args[:1] == ["exec"] and len(args) >= 5:
+        container, shell, flag, command = args[-4:]
+        if TASK_CONTAINER(container) and shell == "bash" and flag == "-c" and VERIFY(command):
+            return container
+    return None
+
+
+def observe(args):
+    build = args[:2] == ["buildx", "build"] and "--load" in args and "-t" in args
+    agent = args[:1] == ["run"] and "--name" in args and TASK_CONTAINER(field(args, "--name"))
+    verifier = verifier_container(args)
+    if not (build or agent or verifier):
+        os.execv(DOCKER, [DOCKER, *args])
+    row = {"command": "build" if build else "verify" if verifier else "run"}
+    with tempfile.TemporaryDirectory(dir=OUT.parent) as sandbox:
+        directory = Path(sandbox)
+        env = os.environ.copy()
+        actual = args
+        if build:
+            metadata = directory / "buildx.json"
+            actual = [*args[:-1], "--metadata-file", str(metadata), args[-1]]
+            env["BUILDX_METADATA_PROVENANCE"] = "max"
+        if verifier:
+            row["container"] = verifier
+            try:
+                row["before"] = container_identity(verifier)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                row["error"] = "verifier_identity_before_missing"
+        result = subprocess.run([DOCKER, *actual], env=env, check=False)
+        rc = result.returncode
+        row["exit_code"] = rc
+        if rc == 0:
+            try:
+                if build:
+                    row.update(build_receipt(metadata, args))
+                elif verifier:
+                    after = container_identity(verifier)
+                    row["after"] = after
+                    if "before" not in row:
+                        pass  # Keep the pre-exec inspection failure.
+                    elif row["before"] != after:
+                        row["error"] = "verifier_identity_changed"
+                    else:
+                        row.update(inventory(verifier, directory))
+                else:
+                    container = field(args, "--name")
+                    row.update(container=container, **container_identity(container))
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+                row["error"] = "docker_evidence_incomplete"
+        try:
+            with OUT.open("a", encoding="utf-8") as output:
+                output.write(json.dumps(row, sort_keys=True) + "\n")
+        except OSError:
+            pass
+    if rc < 0:
+        if -rc not in (signal.SIGKILL, signal.SIGSTOP):
+            signal.signal(-rc, signal.SIG_DFL)
+        os.kill(os.getpid(), -rc)
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(observe(sys.argv[1:]))
